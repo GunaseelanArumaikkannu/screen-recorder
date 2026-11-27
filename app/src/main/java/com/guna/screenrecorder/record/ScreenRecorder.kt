@@ -13,6 +13,7 @@ import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.os.Bundle
+import android.util.Log
 import android.view.Surface
 import java.io.FileDescriptor
 import java.nio.ByteOrder
@@ -35,9 +36,10 @@ data class RecorderConfig(
  * virtual display, plus AAC sound mixed from the microphone and/or the phone's
  * own sound. Pausing cuts the paused stretch out of the file.
  *
- * Threads: one drains the video encoder, one mixes and encodes the sound, and
- * one per sound source reads from it. [start], [pause], [resume] and [stop] are
- * called from one control thread.
+ * Threads: [FrameRenderer] feeds the video encoder a steady frame rate, one
+ * thread drains the video encoder, one mixes and encodes the sound, and one per
+ * sound source reads from it. [start], [pause], [resume] and [stop] are called
+ * from one control thread.
  */
 class ScreenRecorder(
     private val projection: MediaProjection,
@@ -56,9 +58,11 @@ class ScreenRecorder(
     private var videoCodec: MediaCodec? = null
     private var audioCodec: MediaCodec? = null
     private var inputSurface: Surface? = null
+    private var renderer: FrameRenderer? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var videoWidth = 0
     private var videoHeight = 0
+    private var videoFps = 30
 
     @Volatile
     private var stopRequested = false
@@ -70,11 +74,14 @@ class ScreenRecorder(
             if (sources.isNotEmpty()) startAudioEncoder()
             val muxer = SafeMuxer(output, if (audioCodec != null) 2 else 1)
             this.muxer = muxer
+            val renderer = FrameRenderer(inputSurface!!, videoWidth, videoHeight, videoFps, clock)
+            this.renderer = renderer
             clock.start(nowUs())
             virtualDisplay = projection.createVirtualDisplay(
                 "ScreenRecorder", videoWidth, videoHeight, config.dpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, inputSurface, null, null,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, renderer.inputSurface, null, null,
             )
+            renderer.start()
             sources.forEach { it.start() }
             threads += guardedThread("video-encoder") { videoLoop(muxer) }
             audioCodec?.let { codec -> threads += guardedThread("audio-encoder") { audioLoop(codec, muxer) } }
@@ -84,27 +91,30 @@ class ScreenRecorder(
         }
     }
 
+    /** The renderer stops sending frames and the sound stops being kept, so the gap is cut out. */
     fun pause() {
         clock.pause(nowUs())
-        virtualDisplay?.surface = null
     }
 
     fun resume() {
         clock.resume(nowUs())
-        // Frames from before the pause were dropped, so start again from a key frame.
+        // Start the part after the pause with a key frame, so seeking to it is quick.
         videoCodec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
-        virtualDisplay?.surface = inputSurface
     }
 
     /** Stops and closes the file; blocks until done. True if the file is playable. */
     fun stop(): Boolean = shutDown()
 
     private fun shutDown(): Boolean {
+        // A last frame first, so the video runs as long as the sound.
+        runCatching { renderer?.finish() }
         stopRequested = true
         sources.forEach { it.stop() }
         threads.forEach { it.join(THREAD_JOIN_MS) }
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
+        runCatching { renderer?.release() }
+        renderer = null
         for (codec in listOfNotNull(videoCodec, audioCodec)) {
             runCatching { codec.stop() }
             runCatching { codec.release() }
@@ -126,22 +136,21 @@ class ScreenRecorder(
         val (width, height) = VideoSize.fit(config.width, config.height) { w, h -> caps.isSizeSupported(w, h) }
         videoWidth = width
         videoHeight = height
-        val fps = if (caps.areSizeAndRateSupported(width, height, config.fps.toDouble())) {
+        videoFps = if (caps.areSizeAndRateSupported(width, height, config.fps.toDouble())) {
             config.fps
         } else {
             warnings += "This phone can't record ${config.fps} fps at this size, so it records 30 fps."
             30
         }
+        val fps = videoFps
         val bitrate = caps.bitrateRange.clamp(config.bitrate ?: VideoSize.autoBitrate(width, height, fps))
+        Log.i(TAG, "Video ${width}x$height, $fps fps, ${bitrate / 1000} kbps, encoder ${codec.name}")
         val format = MediaFormat.createVideoFormat(VIDEO_MIME, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            // A still screen sends no frames; repeat the last one so the video keeps going.
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / fps)
         }
         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         inputSurface = codec.createInputSurface()
@@ -153,9 +162,6 @@ class ScreenRecorder(
         val info = MediaCodec.BufferInfo()
         var track = -1
         var lastPts = -1L
-        var clockOffset: Long? = null
-        // After a dropped frame, later frames may depend on it: wait for a key frame.
-        var needKeyFrame = true
         var endSent = false
         var giveUpAt = Long.MAX_VALUE
         while (true) {
@@ -174,24 +180,11 @@ class ScreenRecorder(
             val isEnd = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
             val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
             if (!isConfig && info.size > 0 && track >= 0) {
-                // Frame times should be on the System.nanoTime() clock; if a phone uses
-                // another clock, line its first frame up with now.
-                val offset = clockOffset ?: nowUs().let { now ->
-                    if (abs(now - info.presentationTimeUs) > CLOCK_MISMATCH_US) now - info.presentationTimeUs else 0L
-                }.also { clockOffset = it }
-                val pts = clock.recordingUsOf(info.presentationTimeUs + offset)
-                val isKey = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                if (pts == null || pts < 0) {
-                    needKeyFrame = true
-                } else {
-                    if (needKeyFrame && isKey) needKeyFrame = false
-                    if (!needKeyFrame) {
-                        val safePts = if (pts > lastPts) pts else lastPts + 1
-                        info.presentationTimeUs = safePts
-                        muxer.write(track, codec.getOutputBuffer(index)!!, info)
-                        lastPts = safePts
-                    }
-                }
+                // The renderer already stamps frames with their recording time.
+                val pts = if (info.presentationTimeUs > lastPts) info.presentationTimeUs else lastPts + 1
+                info.presentationTimeUs = pts
+                muxer.write(track, codec.getOutputBuffer(index)!!, info)
+                lastPts = pts
             }
             codec.releaseOutputBuffer(index, false)
             if (isEnd) break
@@ -233,15 +226,18 @@ class ScreenRecorder(
         val record = try {
             builder(format).setBufferSizeInBytes(bufferBytes).build()
         } catch (e: Exception) {
+            Log.w(TAG, "Couldn't open $name", e)
             warnings += "Couldn't record $name (${e.message})."
             return
         }
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
+            Log.w(TAG, "Couldn't open $name: not initialized")
             warnings += "Couldn't record $name."
             return
         }
-        sources += AudioSource(sources.size, record, channels)
+        Log.i(TAG, "Recording $name")
+        sources += AudioSource(sources.size, name, record, channels)
     }
 
     private fun startAudioEncoder() {
@@ -256,6 +252,7 @@ class ScreenRecorder(
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec.start()
         } catch (e: Exception) {
+            Log.w(TAG, "Couldn't start the sound encoder", e)
             warnings += "Couldn't record sound (${e.message})."
             runCatching { audioCodec?.release() }
             audioCodec = null
@@ -320,10 +317,15 @@ class ScreenRecorder(
 
     private inner class AudioSource(
         private val index: Int,
+        private val name: String,
         private val record: AudioRecord,
         private val channels: Int,
     ) {
         private var thread: Thread? = null
+
+        // For the log at the end: how much sound arrived, and how loud it got.
+        @Volatile private var framesKept = 0L
+        @Volatile private var peak = 0
 
         fun start() {
             record.startRecording()
@@ -344,6 +346,11 @@ class ScreenRecorder(
                 val capturedAt = nowUs() - frames * 1_000_000L / SAMPLE_RATE
                 val recordingUs = clock.recordingUsOf(capturedAt) ?: continue
                 mixer.write(index, recordingUs * SAMPLE_RATE / 1_000_000, toStereo(buffer, frames, channels))
+                framesKept += frames
+                for (i in 0 until read) {
+                    val level = abs(buffer[i].toInt())
+                    if (level > peak) peak = level
+                }
             }
         }
 
@@ -351,6 +358,12 @@ class ScreenRecorder(
             runCatching { record.stop() }
             thread?.join(THREAD_JOIN_MS)
             record.release()
+            Log.i(
+                TAG,
+                "$name: %.1f s of sound kept, loudest %.0f%%".format(
+                    framesKept.toDouble() / SAMPLE_RATE, peak * 100.0 / Short.MAX_VALUE,
+                ),
+            )
         }
     }
 
@@ -358,11 +371,17 @@ class ScreenRecorder(
         try {
             body()
         } catch (e: Throwable) {
-            if (!stopRequested) onError(e)
+            if (stopRequested) {
+                Log.w(TAG, "$name: error while stopping", e)
+            } else {
+                Log.e(TAG, "$name failed", e)
+                onError(e)
+            }
         }
     }
 
     companion object {
+        private const val TAG = "ScreenRecorder"
         private const val VIDEO_MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         private const val AUDIO_MIME = MediaFormat.MIMETYPE_AUDIO_AAC
         private const val SAMPLE_RATE = 44_100
@@ -376,7 +395,6 @@ class ScreenRecorder(
         private const val DEQUEUE_TIMEOUT_US = 10_000L
         private const val IDLE_WAIT_US = 5_000L
         private const val END_TIMEOUT_US = 3_000_000L
-        private const val CLOCK_MISMATCH_US = 5_000_000L
         private const val THREAD_JOIN_MS = 4_000L
 
         private fun nowUs(): Long = System.nanoTime() / 1000

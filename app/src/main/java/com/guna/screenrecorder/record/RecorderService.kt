@@ -21,6 +21,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Display
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -68,7 +69,7 @@ class RecorderService : Service() {
             ACTION_START -> handleStart(intent)
             ACTION_PAUSE -> worker.execute { pauseRecording() }
             ACTION_RESUME -> worker.execute { resumeRecording() }
-            ACTION_STOP -> worker.execute { stopRecording() }
+            ACTION_STOP -> worker.execute { stopRecording("Stop was tapped") }
             else -> worker.execute { if (recorder == null) finish() }
         }
         return START_NOT_STICKY
@@ -78,7 +79,7 @@ class RecorderService : Service() {
         main.removeCallbacks(ticker)
         overlay?.hide()
         overlay = null
-        worker.execute { if (recorder != null) stopRecording() }
+        worker.execute { if (recorder != null) stopRecording("the service was closed") }
         worker.shutdown()
         super.onDestroy()
     }
@@ -127,7 +128,9 @@ class RecorderService : Service() {
             // Called when the user stops sharing from the system, or the screen locks.
             projection.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
-                    worker.execute { if (this@RecorderService.projection === projection) stopRecording() }
+                    worker.execute {
+                        if (this@RecorderService.projection === projection) stopRecording("Android ended the screen capture")
+                    }
                 }
             }, main)
 
@@ -147,7 +150,7 @@ class RecorderService : Service() {
                     phoneSound = settings.phoneSound,
                 ),
                 output.descriptor.fileDescriptor,
-            ) { error -> worker.execute { stopRecording(error) } }
+            ) { error -> worker.execute { stopRecording("an error", error) } }
             recorder.start()
             this.recorder = recorder
 
@@ -159,6 +162,7 @@ class RecorderService : Service() {
                 restartTicker()
             }
         } catch (e: Exception) {
+            Log.e(TAG, "Couldn't start recording", e)
             runCatching { projection?.stop() }
             projection = null
             output?.finish(keep = false)
@@ -173,6 +177,7 @@ class RecorderService : Service() {
         val status = RecorderState.status.value as? RecorderStatus.Recording ?: return
         if (status.paused) return
         recorder.pause()
+        Log.i(TAG, "Paused at ${formatDuration(status.elapsedMs())}")
         RecorderState.set(status.pausedAt(SystemClock.elapsedRealtime()))
         main.post { refreshNotification(); restartTicker() }
     }
@@ -182,6 +187,7 @@ class RecorderService : Service() {
         val status = RecorderState.status.value as? RecorderStatus.Recording ?: return
         if (!status.paused) return
         recorder.resume()
+        Log.i(TAG, "Resumed at ${formatDuration(status.elapsedMs())}")
         RecorderState.set(status.resumedAt(SystemClock.elapsedRealtime()))
         main.post { refreshNotification(); restartTicker() }
     }
@@ -192,9 +198,10 @@ class RecorderService : Service() {
         ticker.run()
     }
 
-    private fun stopRecording(error: Throwable? = null) {
+    private fun stopRecording(reason: String, error: Throwable? = null) {
         val recorder = recorder ?: return finish()
         this.recorder = null
+        Log.i(TAG, "Stopping: $reason")
         RecorderState.set(RecorderStatus.Saving)
         main.post {
             main.removeCallbacks(ticker)
@@ -208,6 +215,7 @@ class RecorderService : Service() {
         runCatching { projection?.stop() }
         val saved = output?.finish(keep = playable)
         output = null
+        Log.i(TAG, if (saved != null) "Saved $saved" else "Nothing playable was recorded; file removed")
         RecorderState.say(
             when {
                 saved == null -> "The recording failed" + (error?.message?.let { ": $it" } ?: ".")
@@ -323,6 +331,7 @@ class RecorderService : Service() {
     )
 
     companion object {
+        private const val TAG = "RecorderService"
         private const val ACTION_START = "com.guna.screenrecorder.START"
         const val ACTION_PAUSE = "com.guna.screenrecorder.PAUSE"
         const val ACTION_RESUME = "com.guna.screenrecorder.RESUME"

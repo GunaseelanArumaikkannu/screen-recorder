@@ -36,7 +36,8 @@ The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. `assembleRele
 
 | File | What it does |
 | --- | --- |
-| `record/ScreenRecorder.kt` | The recording engine: virtual display → H.264 encoder, sound sources → mixer → AAC encoder, both into the MP4 |
+| `record/ScreenRecorder.kt` | The recording engine: virtual display → frame renderer → H.264 encoder, sound sources → mixer → AAC encoder, both into the MP4 |
+| `record/FrameRenderer.kt` | Hands the encoder a steady frame rate (OpenGL), so a still screen doesn't leave gaps; draws nothing while paused |
 | `record/AudioMixer.kt` | Lines the microphone and the phone's sound up on one timeline and adds them together |
 | `record/PauseClock.kt` | Cuts paused stretches out of the timeline |
 | `record/SafeMuxer.kt` | The MP4 writer, shared by the video and sound threads |
@@ -44,3 +45,6 @@ The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. `assembleRele
 | `overlay/FloatingControls.kt` | The floating time / pause / stop button |
 | `data/Recordings.kt` | Creates, lists and deletes the videos in MediaStore |
 | `ui/` | The home screen (record button and recordings) and the settings screen |
+| `tools/mp4-check.mjs` | `node tools/mp4-check.mjs file.mp4`: track lengths, frame rate, key frames and gaps in a recording |
+
+To see what a recording did on a phone: `adb logcat -s ScreenRecorder RecorderService`. It shows the video settings, why the recording stopped, and how much sound each source gave, with its loudest level.

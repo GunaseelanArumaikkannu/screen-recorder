@@ -8,6 +8,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.content.res.ColorStateList
+import android.os.Build
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -85,14 +86,41 @@ class FloatingControls(
 
     fun show() {
         if (shown) return
-        root.onDrag = { dx, dy ->
-            params.x += dx
-            params.y += dy
-            if (shown) windowManager.updateViewLayout(root, params)
+        var startX = 0
+        var startY = 0
+        root.onDragStart = {
+            startX = params.x
+            startY = params.y
         }
+        // Placed from where the drag began, not step by step, so touch-position
+        // errors can't add up (on some phones they grow as the window moves).
+        root.onDrag = { dx, dy -> moveTo(startX + dx, startY + dy) }
+        root.onDragEnd = { snapToSide() }
         windowManager.addView(root, params)
         shown = true
     }
+
+    /** Moves the pill, keeping all of it on the screen. */
+    private fun moveTo(x: Int, y: Int) {
+        val (screenWidth, screenHeight) = screenSize()
+        params.x = x.coerceIn(0, maxOf(0, screenWidth - root.width))
+        params.y = y.coerceIn(0, maxOf(0, screenHeight - root.height))
+        if (shown) windowManager.updateViewLayout(root, params)
+    }
+
+    /** After a drag, slides to the nearer side of the screen, out of the way. */
+    private fun snapToSide() {
+        val (screenWidth, _) = screenSize()
+        val nearLeft = params.x + root.width / 2 < screenWidth / 2
+        moveTo(if (nearLeft) dp(12) else screenWidth - root.width - dp(12), params.y)
+    }
+
+    private fun screenSize(): Pair<Int, Int> =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            windowManager.maximumWindowMetrics.bounds.let { it.width() to it.height() }
+        } else {
+            context.resources.displayMetrics.let { it.widthPixels to it.heightPixels }
+        }
 
     fun update(elapsedMs: Long, paused: Boolean) {
         time.text = formatDuration(elapsedMs)
@@ -119,20 +147,23 @@ class FloatingControls(
         setOnClickListener { onClick() }
     }
 
-    /** A row that can be dragged by any part of it; taps still reach the buttons. */
+    /**
+     * A row that can be dragged by any part of it; taps still reach the buttons.
+     * [onDrag] gets how far the finger is from where the drag began.
+     */
     private class DragLayout(context: Context) : LinearLayout(context) {
+        var onDragStart: (() -> Unit)? = null
         var onDrag: ((Int, Int) -> Unit)? = null
+        var onDragEnd: (() -> Unit)? = null
         private val slop = ViewConfiguration.get(context).scaledTouchSlop
         private var downX = 0f
         private var downY = 0f
-        private var lastX = 0f
-        private var lastY = 0f
         private var dragging = false
 
         override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> startTouch(event)
-                MotionEvent.ACTION_MOVE -> if (!dragging && movedPastSlop(event)) beginDrag(event)
+                MotionEvent.ACTION_MOVE -> if (!dragging && movedPastSlop(event)) beginDrag()
             }
             return dragging
         }
@@ -142,18 +173,15 @@ class FloatingControls(
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> startTouch(event)
                 MotionEvent.ACTION_MOVE -> {
-                    if (!dragging && movedPastSlop(event)) beginDrag(event)
+                    if (!dragging && movedPastSlop(event)) beginDrag()
                     if (dragging) {
-                        val dx = (event.rawX - lastX).toInt()
-                        val dy = (event.rawY - lastY).toInt()
-                        if (dx != 0 || dy != 0) {
-                            onDrag?.invoke(dx, dy)
-                            lastX += dx
-                            lastY += dy
-                        }
+                        onDrag?.invoke((event.rawX - downX).roundToInt(), (event.rawY - downY).roundToInt())
                     }
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> dragging = false
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) onDragEnd?.invoke()
+                    dragging = false
+                }
             }
             return true
         }
@@ -167,10 +195,9 @@ class FloatingControls(
         private fun movedPastSlop(event: MotionEvent) =
             abs(event.rawX - downX) > slop || abs(event.rawY - downY) > slop
 
-        private fun beginDrag(event: MotionEvent) {
+        private fun beginDrag() {
             dragging = true
-            lastX = event.rawX
-            lastY = event.rawY
+            onDragStart?.invoke()
         }
     }
 

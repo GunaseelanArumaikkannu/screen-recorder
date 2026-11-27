@@ -58,7 +58,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -119,11 +118,13 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
     var recordings by remember { mutableStateOf<List<Recording>?>(null) }
     var askDelete by remember { mutableStateOf<Recording?>(null) }
     var deleteNeedingConsent by remember { mutableStateOf<Uri?>(null) }
+    var askOverlay by remember { mutableStateOf(false) }
+    // Set while the user is in Android's "Display over other apps" screen.
+    var startWhenBack by remember { mutableStateOf(false) }
 
     LaunchedEffect(reloadKey) {
         recordings = withContext(Dispatchers.IO) { runCatching { Recordings.load(context) }.getOrDefault(emptyList()) }
     }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { reloadKey++ }
     LaunchedEffect(Unit) {
         RecorderState.messages.collect { message ->
             reloadKey++
@@ -149,16 +150,7 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
         }
         askForScreen()
     }
-    fun startRecording() {
-        if (settings.floatingButton && !Settings.canDrawOverlays(context)) {
-            scope.launch {
-                val result = snackbar.showSnackbar(
-                    "The floating button needs “Display over other apps”.",
-                    actionLabel = "Allow",
-                )
-                if (result == SnackbarResult.ActionPerformed) openOverlaySettings(context)
-            }
-        }
+    fun continueStart() {
         val needed = buildList {
             if (settings.wantsSound && !context.has(Manifest.permission.RECORD_AUDIO)) add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !context.has(Manifest.permission.POST_NOTIFICATIONS)) {
@@ -166,6 +158,17 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
             }
         }
         if (needed.isEmpty()) askForScreen() else permissionLauncher.launch(needed.toTypedArray())
+    }
+    fun startRecording() {
+        // Ask for the floating button first, so it doesn't clash with Android's recording prompt.
+        if (settings.floatingButton && !Settings.canDrawOverlays(context)) askOverlay = true else continueStart()
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        reloadKey++
+        if (startWhenBack) {
+            startWhenBack = false
+            continueStart()
+        }
     }
 
     val deleteConsentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
@@ -241,6 +244,29 @@ fun HomeScreen(onOpenSettings: () -> Unit) {
                 }
             }
         }
+    }
+
+    if (askOverlay) {
+        AlertDialog(
+            onDismissRequest = { askOverlay = false },
+            title = { Text("Show the floating button?") },
+            text = {
+                Text(
+                    "To pause and stop from over other apps, Screen Recorder needs " +
+                        "“Display over other apps”. Turn it on, then come back and recording starts.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    askOverlay = false
+                    startWhenBack = true
+                    openOverlaySettings(context)
+                }) { Text("Allow") }
+            },
+            dismissButton = {
+                TextButton(onClick = { askOverlay = false; continueStart() }) { Text("Record without it") }
+            },
+        )
     }
 
     askDelete?.let { recording ->
