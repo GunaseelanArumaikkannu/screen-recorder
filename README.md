@@ -7,7 +7,7 @@ An Android screen recorder in Kotlin and Jetpack Compose. It needs Android 10 or
 - Records the screen to MP4 (H.264 video, AAC sound), saved to `Movies/ScreenRecorder`, so the videos show in the Gallery.
 - Records sound from the microphone, the phone's own sound, both mixed together, or none.
 - Pause and resume. The paused part is cut out of the video.
-- Pause and Stop from the notification, or from a floating button you can drag over other apps.
+- Pause and Stop from the notification, or from a floating button over other apps. It shrinks to a faint dot while recording (tap it for the controls) and remembers where you dragged it.
 - Settings: resolution (480p, 720p, 1080p, full screen), 30 or 60 fps, and quality (Auto, or 4, 8 or 16 Mbps).
 - A list of your recordings that you can play, share or delete.
 
@@ -15,8 +15,8 @@ An Android screen recorder in Kotlin and Jetpack Compose. It needs Android 10 or
 
 - Android asks "Start recording?" every time. No app can skip that prompt. From Android 14 you can pick one app or the whole screen.
 - Apps that block screenshots (banking apps, Netflix and similar) record as black.
-- The phone's own sound: calls, and apps that block sound capture, record silent.
-- The floating button shows up in the video too.
+- The phone's own sound: Android only lets apps capture media, game and "unknown" sound. Notification, ringtone and alarm sounds, calls, and apps that block capture are left out. The microphone picks notification sounds up from the speaker.
+- The floating button shows up in the video too (as a small dot). Recording "A single app" leaves it out.
 - Rotating the phone while recording keeps the starting shape; the picture gets black bars.
 
 ## Build

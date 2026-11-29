@@ -99,14 +99,19 @@ fun SettingsScreen(onBack: () -> Unit) {
             ) { value -> change { it.copy(mic = value) } }
             SwitchRow(
                 title = "Phone's own sound",
-                detail = "Sound from apps and games. Calls, and some apps that protect their sound, stay silent.",
+                detail = "Sound from apps and games. Android doesn't let apps record notification, " +
+                    "ringtone or alarm sounds, calls, or apps that protect their sound. Turn on the " +
+                    "microphone to catch notification sounds through the speaker.",
                 checked = settings.phoneSound,
             ) { value -> change { it.copy(phoneSound = value) } }
 
             Section("Controls")
             SwitchRow(
                 title = "Floating button",
-                detail = "Pause and stop from a small button over other apps. It shows in the video too.",
+                detail = "Pause and stop from over other apps. While recording it shrinks to a faint " +
+                    "dot (tap it for the controls) and stays where you last put it. It still shows " +
+                    "in the video; to keep it out, pick “A single app” when Android asks, " +
+                    "or turn this off and use the notification.",
                 checked = settings.floatingButton,
             ) { value -> change { it.copy(floatingButton = value) } }
             if (settings.floatingButton && !canOverlay) {
